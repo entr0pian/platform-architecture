@@ -37,7 +37,7 @@ flowchart TD
 
     C -->|reconciled by| CO["component-operator"]
     CO -->|owns| GHR["GitHubRepository XR"]
-    CO -->|creates, no ownership| SR["ScaffoldRequest"]
+    CO -->|owns| SR["ScaffoldRequest"]
 
     subgraph XP["Crossplane"]
         GHR
@@ -111,17 +111,18 @@ flowchart LR
     DB["Database"] -->|componentRef| Comp
     Q["Queue"] -->|componentRef| Comp
     Comp -->|owns| GHR["GitHubRepository XR"]
-    Comp -->|"creates, no ownership"| SR["ScaffoldRequest"]
+    Comp -->|owns| SR["ScaffoldRequest"]
 ```
 
-Two deliberate, explicitly-documented exceptions to "no ownership, no orchestration":
+Two deliberate, explicitly-documented exceptions to "no ownership, no orchestration" — both
+owned via `ownerReference`, so deleting a `Component` cascades to both:
 
-- **`GitHubRepository`** — `Component` creates *and owns* it (`ownerReference`), because
-  a component's source repo is intrinsic to its identity, not an optional capability.
-  Deleting a `Component` therefore cascades to deleting the real GitHub repo.
-- **`ScaffoldRequest`** — `Component` creates it once the repo is ready, but does **not**
-  own it, so this audit record of "which template produced this repo" survives even
-  after the `Component` (and repo) it came from are deleted.
+- **`GitHubRepository`** — `Component` creates *and owns* it, because a component's source
+  repo is intrinsic to its identity, not an optional capability. Deleting a `Component`
+  therefore cascades to deleting the real GitHub repo.
+- **`ScaffoldRequest`** — `Component` creates *and owns* it once the repo is ready. It's
+  cascade-deleted along with the `Component` and its repo, so there's no independent
+  audit-record lifecycle once either is gone.
 
 **Abstraction boundary** — a developer only ever touches the top layer:
 
