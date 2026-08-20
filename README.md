@@ -1,90 +1,127 @@
-# Platform Architecture
+# Internal Developer Platform
 
-A Kubernetes-native internal developer platform that provides declarative APIs for
-software onboarding, infrastructure provisioning, and multi-cluster GitOps delivery. A
-small task-management application serves as the reference workload used to exercise the
-platform end-to-end.
+A Kubernetes-native platform engineering project exploring how higher-level developer
+APIs can orchestrate repository creation, infrastructure provisioning, application
+deployment, and multi-cluster GitOps delivery — so that onboarding a new piece of
+software is "apply a CR," not "hand-assemble Terraform, Helm, and Argo CD config." A
+small task-management app (`backend` / `frontend`) is the reference workload used to
+exercise the platform end-to-end.
 
-```
-                              Developer
-                                  │
-                                  ▼
-                        Backstage / kubectl
-                                  │
-                                  ▼
-                           Platform API
-                                  │
-                  ┌───────────────┼───────────────┐
-                  ▼               ▼               ▼
-             Component        Database        Deployment
-             Controller       Controller       Controller
-                  │               │               │
-                  ▼               ▼               ▼
-             Crossplane       Crossplane       GitOps Repo
-                  │               │               │
-                  ▼               ▼               ▼
-               GitHub            AWS            Argo CD
-                                                    │
-                                              ┌─────┴─────┐
-                                              ▼           ▼
-                                             dev         prod
-```
+This repo (`platform-architecture`) is the platform's architecture hub: the
+[resource model](./PLATFORM_API_ARCHITECTURE.md) plus this overview. The implementation
+lives across the repos in the [map below](#repository-map).
 
-| Capability | Status |
-|---|---|
-| Multi-cluster Argo CD delivery | ✅ Implemented |
-| Crossplane infrastructure APIs | ✅ Implemented |
-| Backend operator | ✅ Implemented |
-| Component API / operator | 🚧 In development |
-| ComponentDeployment / release API | 📋 Planned |
-| Backstage developer portal | 🚧 Early development |
+**Key capabilities**
 
-Deeper reference: [`PLATFORM_API_ARCHITECTURE.md`](./PLATFORM_API_ARCHITECTURE.md) — the
-formal `Component` resource model.
+- **Self-service software onboarding** through a `Component` API, reconciled by a Go
+  ([Kubebuilder](https://book.kubebuilder.io/)) operator
+- **Automated repository provisioning and scaffolding** — a new GitHub repo, seeded from
+  a versioned template, created from a single CR
+- **Infrastructure as Kubernetes APIs** via [Crossplane](https://www.crossplane.io/)
+  Compositions, so infra is `kubectl apply`, not a console click
+- **Multi-cluster GitOps delivery** with [Argo CD](https://argo-cd.readthedocs.io/)
+  ApplicationSets across `dev`, `prod`, and a `management` control-plane cluster
+- **Supporting cluster infrastructure**: Prometheus/Grafana observability, KEDA
+  autoscaling, Atlas schema migrations, External Secrets
+- **[Backstage](https://backstage.io/)** (planned) as the eventual developer-facing
+  catalog and single pane of glass
 
 ---
 
-## 1. Building Blocks
+## Architecture
 
-| System | Role |
-|---|---|
-| **Kubernetes** | Runtime substrate for everything else. |
-| **[Crossplane](https://www.crossplane.io/)** | Turns cloud infra (AWS RDS, SQS, GitHub repos) into Kubernetes CRs. A `Composition` maps a namespaced XR onto real provider resources — provisioning is `kubectl apply`, not a console click. Compositions ship as versioned OCI packages from [`crossplane-compositions`](https://github.com/entr0pian/crossplane-compositions). |
-| **[Argo CD](https://argo-cd.readthedocs.io/)** | GitOps delivery engine. One centralized instance on the `management` cluster pushes to every environment — see [§4](#4-deployment-mechanics). |
-| **[Backstage](https://backstage.io/)** | Intended developer portal / software catalog — see [§5](#5-backstage). |
+```mermaid
+flowchart TD
+    Dev(["Developer"]) --> C["Component CR"]
+    BS["Backstage catalog (planned)"] -.-> C
+
+    C -->|reconciled by| CO["component-operator"]
+    CO -->|owns| GHR["GitHubRepository XR"]
+    CO -->|creates, no ownership| SR["ScaffoldRequest"]
+
+    subgraph XP["Crossplane"]
+        GHR
+    end
+
+    GHR --> GH[("GitHub repository")]
+    SR --> SO["scaffold-operator"]
+    SO -->|renders template, one commit| GH
+
+    GH -.->|"manual onboarding PR (today)"| AR["application-repositories<br/>(catalog + values)"]
+    AR --> ACD["Argo CD<br/>ApplicationSets"]
+    ACD --> DEVC[("dev cluster")]
+    ACD --> PRODC[("prod cluster")]
+```
+
+Solid arrows are automated and deployed today; the dashed arrows are the two points
+where a human is still in the loop — Backstage isn't wired to create `Component`
+resources yet, and there's no operator that turns a scaffolded repo into an
+`application-repositories` onboarding PR (see [Roadmap](#roadmap)). Everything else in
+the diagram is real: `component-operator` and `scaffold-operator` are both running in
+the `management` cluster today.
 
 ---
 
-## 2. Platform API — the `Component` Resource Model
+## How It Works
+
+What happens between "a developer wants a new service" and "it's running in `dev`":
+
+```mermaid
+sequenceDiagram
+    actor Dev as Developer
+    participant CO as component-operator
+    participant XP as Crossplane
+    participant GH as GitHub
+    participant SO as scaffold-operator
+    participant AR as application-repositories
+    participant ACD as Argo CD
+
+    Dev->>CO: apply Component/payments
+    CO->>XP: create owned GitHubRepository XR
+    XP->>GH: provision repository
+    CO->>SO: create ScaffoldRequest (repo Ready)
+    SO->>GH: render platform-scaffolds template, commit
+    Note over Dev,AR: Manual today — no operator does this yet
+    Dev->>AR: PR: catalog/values entry for the service
+    ACD->>AR: read catalog + values
+    ACD->>ACD: sync Application to dev / prod
+```
+
+The first half of this flow (`Component` → repository → scaffold) is fully automated.
+The second half (getting the new repo into `application-repositories` so Argo CD can
+find it) is still a hand-written PR — the same gap called out in
+[Multi-Cluster Delivery](#multi-cluster-delivery).
+
+---
+
+## Platform APIs
 
 A small API layer above raw Crossplane/Kubernetes resources: onboarding new software is
-"create a CR," not "hand-author a Composition claim." Full rules in
-[`PLATFORM_API_ARCHITECTURE.md`](./PLATFORM_API_ARCHITECTURE.md).
+"create a CR," not "hand-author a Composition claim." Full rules, including the two
+named exceptions below, live in [`PLATFORM_API_ARCHITECTURE.md`](./PLATFORM_API_ARCHITECTURE.md).
 
-**Why `Component` doesn't orchestrate everything:** related capabilities are modeled as
-independent resources rather than fields on `Component`, so databases, deployments,
-queues, and future capabilities can evolve independently without turning `Component`
-into a monolithic orchestration API. `Component` itself is only the identity record
-(name, owner, repository); everything else is a separate CR correlated back to it via
-`spec.componentRef.name` (authoritative) plus a derived `platform.taskapp.io/component=<name>`
-label (for discovery).
+`Component` is deliberately just an identity record (name, owner, repository) — every
+related capability is its own CR, correlated back via `spec.componentRef.name`, rather
+than a field on `Component`. That keeps databases, deployments, and queues free to
+evolve independently instead of turning `Component` into a monolithic orchestration API.
 
-```
-Component
-   │
-   ├── reconciles → GitHubRepository XR → Crossplane → GitHub
-   │
-   └── referenced by
-          ├── ComponentDeployment
-          ├── Database
-          └── Queue
+```mermaid
+flowchart LR
+    CD["ComponentDeployment"] -->|componentRef| Comp["Component"]
+    DB["Database"] -->|componentRef| Comp
+    Q["Queue"] -->|componentRef| Comp
+    Comp -->|owns| GHR["GitHubRepository XR"]
+    Comp -->|"creates, no ownership"| SR["ScaffoldRequest"]
 ```
 
-Repository ownership is the one deliberately documented exception to that rule —
-`Component`'s controller creates and owns the `GitHubRepository` XR directly, so
-deleting a `Component` cascades to delete the real GitHub repository. See
-`PLATFORM_API_ARCHITECTURE.md`'s *Ownership Exception* section for the full reasoning
-and consequences.
+Two deliberate, explicitly-documented exceptions to "no ownership, no orchestration":
+
+- **`GitHubRepository`** — `Component` creates *and owns* it (`ownerReference`), because
+  a component's source repo is intrinsic to its identity, not an optional capability.
+  Deleting a `Component` therefore cascades to deleting the real GitHub repo.
+- **`ScaffoldRequest`** — `Component` creates it once the repo is ready, but does **not**
+  own it, so this audit record of "which template produced this repo" survives even
+  after the `Component` (and repo) it came from are deleted.
 
 **Abstraction boundary** — a developer only ever touches the top layer:
 
@@ -95,37 +132,85 @@ and consequences.
 | Provider API | Crossplane managed resources |
 | External systems | GitHub, AWS, Kubernetes |
 
-Implemented today: [`component-operator`](https://github.com/entr0pian/component-operator)
-(in development) reconciles `platform.taskapp.io/v1alpha1 Component` against the
-`GitHubRepository` XR in
-[`crossplane-compositions/apis/githubrepository`](https://github.com/entr0pian/crossplane-compositions/tree/main/apis/githubrepository).
-Its `spec.componentRef.name` field is the pattern every future related-resource XRD
-reuses, regardless of whether it ends up Component-owned.
+---
+
+## Architecture Principles
+
+**Kubernetes-native APIs** — platform capabilities are exposed as CRDs, not as a bespoke
+CLI or web form. A developer already fluent in `kubectl` doesn't need to learn a
+separate platform tool.
+
+**Operators as orchestrators** — higher-level controllers coordinate platform
+capabilities while keeping each responsibility in its own controller. `component-operator`
+provisions identity/repository; `scaffold-operator` renders templates; neither reaches
+into the other's job.
+
+**GitOps for deployment state** — desired deployment state lives in
+`application-repositories`, and Argo CD reconciles it into target clusters. No `kubectl
+apply` against a live cluster for application delivery, and no cluster URLs hardcoded
+anywhere — clusters are matched purely by an `environment` label.
+
+**Crossplane for infrastructure APIs** — Compositions expose reusable infrastructure
+abstractions (a GitHub repo, eventually a database or queue) as Kubernetes CRs instead of
+requiring application teams to manage cloud-specific resources directly.
+
+**Separation of concerns** — orchestration (`component-operator`), repository
+provisioning (Crossplane), repository scaffolding (`scaffold-operator`), infrastructure
+provisioning (Crossplane), deployment configuration (`application-repositories`), and
+GitOps reconciliation (Argo CD) are six different systems on purpose, joined only by
+`componentRef` and Git.
 
 ---
 
-## 3. Cluster Topology
+## Platform Components
 
-Three [kind](https://kind.sigs.k8s.io/) clusters:
+| Component | Does | Status |
+|---|---|---|
+| **component-operator** | Reconciles `Component` → owned `GitHubRepository` XR, creates `ScaffoldRequest` | Implemented — deployed to `management` |
+| **scaffold-operator** | Executes `ScaffoldRequest`: renders a `platform-scaffolds` template into the new repo as one commit | Implemented — deployed to `management` |
+| **platform-scaffolds** | Versioned repository templates (`golang-service` today) | Implemented — one template, used in production |
+| **crossplane-compositions** | Crossplane `Configuration` packages, released as OCI artifacts | Implemented — `GitHubRepository` package |
+| **backend-operator** | Alternative `Backend` CR → Deployment/Service/RDSInstance/SQSQueue reconciler | Implemented — code-complete, disabled in every environment today |
+| **Argo CD + ApplicationSets** | GitOps delivery across `dev`/`prod`/`management` | Implemented |
+| **Backstage** | Developer portal / software catalog | Planned — stock `create-app` scaffold, Kubernetes plugin not wired to any cluster or entity |
 
-| Cluster | Role |
+`backend-operator` predates the `Component` API — it was the platform's first
+proof-of-concept for "one CR owns several heterogeneous children," and its results
+directly informed the ownership-exception design above. It's fully built but currently
+toggled off (`operator.enabled: false`) everywhere; the `backend` component runs off the
+plain Helm chart instead.
+
+---
+
+## Repository Map
+
+| Repository | Responsibility |
 |---|---|
-| `management` | Runs the single Argo CD instance, plus Crossplane and its providers. Nothing application-facing runs here. |
-| `dev` / `prod` | Workload clusters — where onboarded components actually run. |
-
-Argo CD on `management` reaches *out* to `dev`/`prod`; there's no per-environment Argo CD
-install. Each cluster is provisioned via kind + per-environment Terraform (IAM,
-Secrets Manager, ESO credentials) and registered with Argo CD via an `environment: <name>`
-label on its cluster Secret — the only thing tying GitOps config to a physical cluster.
+| [platform-architecture](https://github.com/entr0pian/platform-architecture) | This repo — architecture overview and the `Component` resource model |
+| [component-operator](https://github.com/entr0pian/component-operator) | Reconciles `Component` → owned `GitHubRepository` XR, creates `ScaffoldRequest` |
+| [scaffold-operator](https://github.com/entr0pian/scaffold-operator) | Executes `ScaffoldRequest` against a `platform-scaffolds` template |
+| [platform-scaffolds](https://github.com/entr0pian/platform-scaffolds) | Versioned application-repository templates |
+| [crossplane-compositions](https://github.com/entr0pian/crossplane-compositions) | Crossplane `Configuration` packages, published as OCI artifacts |
+| [application-repositories](https://github.com/entr0pian/application-repositories) | GitOps source of truth — `catalog/`, `infra/`, `packages/` |
+| [argocd](https://github.com/entr0pian/argocd) | Bootstraps the 3 ApplicationSets; no per-app config lives here |
+| [backend-operator](https://github.com/entr0pian/backend-operator) | Alternative `Backend` CR reconciler — built, not currently enabled |
+| [backstage](https://github.com/entr0pian/backstage) | Planned developer portal — early scaffold |
+| [helm-charts](https://github.com/entr0pian/helm-charts) | Helm charts for every app + cluster-infrastructure component |
+| [backend](https://github.com/entr0pian/backend) / [frontend](https://github.com/entr0pian/frontend) | Reference workload used to exercise the platform end-to-end |
 
 ---
 
-## 4. Deployment Mechanics
+## Multi-Cluster Delivery
 
-How a `git push` becomes a running pod. [`taskapp-argocd`](https://github.com/entr0pian/argocd)
-itself does almost nothing — it bootstraps three ApplicationSets that read directly from
-[`application-repositories`](https://github.com/entr0pian/application-repositories), the
-actual source of truth for *what deploys where*:
+Three [kind](https://kind.sigs.k8s.io/) clusters. A single, centralized Argo CD instance
+runs on `management` and reaches *out* to `dev`/`prod` — there's no per-environment Argo
+CD install, and no cluster URL is hardcoded anywhere. Each cluster is registered with an
+`environment: <name>` label on its cluster Secret, which is the only thing tying GitOps
+config to a physical cluster.
+
+[`argocd`](https://github.com/entr0pian/argocd) itself does almost nothing beyond
+bootstrapping three ApplicationSets that read directly from
+[`application-repositories`](https://github.com/entr0pian/application-repositories):
 
 | ApplicationSet | Reads | Generates |
 |---|---|---|
@@ -134,67 +219,82 @@ actual source of truth for *what deploys where*:
 | `taskapp-packages` | `packages/<package>/<env>.yaml` | one per Crossplane platform-API package × environment |
 
 ```
-PR to apps/backend → CI builds + pushes image
-        ↓
 application-repositories/catalog/backend/dev.yaml   (identity: repo, chart, namespace)
 application-repositories/values/backend/dev.yaml    (what changes every deploy: image tag)
         ↓  taskapp-catalog ApplicationSet: merges catalog+values by name,
-        ↓  matrixes against Argo CD's clusters by `environment` label
+        ↓  matrixes against Argo CD's registered clusters by `environment` label
 Argo CD Application "backend-dev" → synced to the `dev` cluster
 ```
 
-Identity (`catalog/`/`infra`) and deploy-time values are kept in separate files on
-purpose, so CI write access can eventually be scoped to `values/` alone — no cluster URL
-is ever hardcoded anywhere. Onboarding something new is a PR of one or two files there;
-nothing in `taskapp-argocd` changes. One known gap: CI no longer auto-writes image tags
-into `values/`; that file is hand-edited until it's repointed.
-
-That hand-edit step is a gap the planned release operator is meant to close — see [§6](#6-operators).
+Identity (`catalog/`/`infra/`) and deploy-time values are split on purpose, so CI write
+access can eventually be scoped to `values/` alone. **Known gap:** CI no longer
+auto-writes image tags into `values/` — that mechanism was retired and not yet replaced,
+so it's hand-edited today. A planned release operator (see [Roadmap](#roadmap)) is meant
+to close this.
 
 ---
 
-## 5. Backstage
+## Infrastructure Provisioning
 
-Goal: every onboarded `Component` shows up as a Backstage catalog entity, with its
-[Kubernetes plugin](https://backstage.io/docs/features/kubernetes/overview/) surfacing
-the live objects belonging to it (Deployments, the owned `GitHubRepository`, future
-`Database`/`Queue`) on that entity's page — turning "show me everything belonging to
-`payments`" from a label query into a page load.
+Crossplane turns cloud/external infrastructure into Kubernetes CRs. A `Composition` maps
+a namespaced XR onto real provider resources, so provisioning is `kubectl apply`, not a
+console click. Compositions ship as versioned OCI packages from
+[`crossplane-compositions`](https://github.com/entr0pian/crossplane-compositions) and are
+deployed by the `taskapp-packages` ApplicationSet — publishing a new package version
+never deploys it anywhere by itself; only editing its `application-repositories` package
+file does.
 
-**Current state:** `backstage` (in development) is still the stock
-`@backstage/create-app` scaffold — the Kubernetes plugin is present but not yet pointed
-at any real cluster, and the catalog has no real entities. Not wired up yet.
+Today's implemented package is `GitHubRepository` (backs the `Component` ownership
+exception above). Older RDS/SQS compositions, used by `backend-operator` when enabled,
+predate this OCI/namespaced-XR model and stay cluster-scoped until reworked into the
+same pattern.
+
+Supporting cluster infrastructure, deployed the same GitOps way through the
+`taskapp-infra` ApplicationSet:
+
+| Infra component | Purpose |
+|---|---|
+| kube-prometheus-stack | Cluster + platform observability (Prometheus, Grafana) |
+| KEDA | Event-driven autoscaling |
+| Atlas Operator | Declarative schema migrations (backs `backend-operator`'s `AtlasSchema`) |
+| External Secrets | Syncs AWS Secrets Manager into cluster Secrets |
 
 ---
 
-## 6. Operators
+## Project Status
 
-### Backend Operator
+| Capability | Status |
+|---|---|
+| `Component` API | **Implemented** — `component-operator` deployed and reconciling in `management` |
+| GitHub repository provisioning | **Implemented** — Crossplane `GitHubRepository` XR, owned by `Component` |
+| Repository scaffolding | **Implemented** — `scaffold-operator` deployed; one template (`golang-service`) live |
+| Multi-cluster Argo CD delivery | **Implemented** — 3 ApplicationSets across dev/prod/management |
+| Crossplane infrastructure APIs | **Implemented** — `GitHubRepository` on the OCI/namespaced-XR model; legacy RDS/SQS pending rework |
+| `backend` Kubebuilder operator | **Implemented**, disabled in every environment today |
+| Automated `application-repositories` onboarding | **Planned** — currently a hand-written PR after scaffolding |
+| `ComponentDeployment` / release API | **Planned** — would also close the CI write-back gap |
+| Backstage developer portal | **Planned** — scaffolded only, not wired to the cluster or catalog |
 
-Predates the `Component` API — the platform's first proof-of-concept for "one CR owns
-several heterogeneous children," and its results directly informed the ownership-exception
-design in §2. [`taskapp-backend-operator`](https://github.com/entr0pian/backend-operator)
-reconciles a `Backend` CR — image/replicas plus optional `database`/`queue` specs — into
-a full set of owned resources (`ownerReference`):
+---
 
-- a `Deployment` + `Service`,
-- an `RDSInstance` Crossplane claim (+ an `AtlasSchema` XR for inline SQL) when
-  `database` is set,
-- an `SQSQueue` claim when `queue` is set,
-- an `ExternalSecret` wiring connection details into the Deployment.
+## Roadmap
 
-It's the working proof that one controller can safely own both plain Kubernetes objects
-and Crossplane XRs together. Toggled via `operator.enabled` per environment.
+- **Release API** (`ComponentDeployment` or similar) to replace hand-edited `values/*.yaml` files
+- **Onboarding automation** — close the gap between a scaffolded repo and its `application-repositories` entry
+- **Backstage integration** — real catalog entities backed by `Component`, Kubernetes plugin wired to live objects
+- **More scaffold templates** beyond `golang-service`
+- **Database / Queue APIs** — extend the `componentRef` pattern beyond `GitHubRepository`
+- **Rework legacy RDS/SQS Compositions** onto the namespaced-XR/OCI model
+- **Policy and governance** once more than one team is onboarding components
 
-### Component Operator
+---
 
-[`component-operator`](https://github.com/entr0pian/component-operator) reconciles
-`platform.taskapp.io/v1alpha1 Component` against the `GitHubRepository` XR, per §2 — the
-first controller in the platform API layer. In development, about to be pushed.
+## Documentation
 
-### Release Operator (planned)
-
-Would close the hand-edit gap in §4: reconcile a CR (e.g. a `ComponentDeployment`, per
-§2) into a commit against `application-repositories/values/<service>/<env>.yaml`,
-turning "release `payments` to `dev` at tag `abc123`" into a CR apply instead of a
-hand-written file edit. Not built yet.
+- [`PLATFORM_API_ARCHITECTURE.md`](./PLATFORM_API_ARCHITECTURE.md) — the full `Component`
+  resource model: relationship rules, the ownership/creation exceptions, and their
+  cascade-delete consequences
+- [`platform-scaffolds`](https://github.com/entr0pian/platform-scaffolds) — scaffold
+  manifest format and the templates it ships
+- [`application-repositories`](https://github.com/entr0pian/application-repositories) —
+  exact file shape for onboarding a service, infra component, or package

@@ -25,8 +25,10 @@ For example, Component does not automatically create:
 - other infrastructure resources
 
 The one named exception is GitHubRepository — see OWNERSHIP EXCEPTION
-below. Every other related resource type follows the default rule above
-until a similarly explicit exception is written down for it.
+below. ScaffoldRequest is a second, differently-shaped exception —
+Component's controller creates it but does not own it — see CREATION
+EXCEPTION below. Every other related resource type follows the default
+rule above until a similarly explicit exception is written down for it.
 
 
 RELATIONSHIP MODEL
@@ -216,7 +218,10 @@ IMPORTANT ARCHITECTURAL RULES
 9. Avoid ownerReferences between these high-level platform resources,
    as a default rule. GitHubRepository is the one named exception — see
    OWNERSHIP EXCEPTION below. Adding another exception requires the same
-   explicit write-up, not silent precedent-following.
+   explicit write-up, not silent precedent-following. ScaffoldRequest is
+   created by Component's controller (rule 2's exception) but does NOT
+   get an ownerReference (rule 9 still holds for it) — see CREATION
+   EXCEPTION below.
 
 10. Avoid annotations on Component containing lists of related resources.
 
@@ -224,10 +229,12 @@ IMPORTANT ARCHITECTURAL RULES
     should not make Component responsible for orchestrating the lifecycle
     of all platform capabilities — except GitHubRepository, which
     Component's own controller does create and own (see OWNERSHIP
-    EXCEPTION below). Rationale: modeling capabilities as independent
-    resources rather than fields on Component lets each one (database,
-    deployment, queue, ...) evolve independently, instead of turning
-    Component into a monolithic orchestration API.
+    EXCEPTION below), and ScaffoldRequest, which Component's own
+    controller creates but does not own (see CREATION EXCEPTION below).
+    Rationale: modeling capabilities as independent resources rather than
+    fields on Component lets each one (database, deployment, queue, ...)
+    evolve independently, instead of turning Component into a monolithic
+    orchestration API.
 
 12. An exception to rules 2/3/9/11 must be named explicitly in this
     document, with its consequences (especially deletion/cascade
@@ -279,6 +286,62 @@ needs to be safer, the fix is a deletionPolicy passthrough field on the
 Composition/XRD (set to Orphan) — not removing the ownerReference, which
 would just move the problem back to "cleaning up an orphaned repo is a
 manual step."
+
+
+CREATION EXCEPTION: ScaffoldRequest
+====================================
+
+ScaffoldRequest is a second, differently-shaped exception to rules
+2/9/11. Component's controller creates it, breaking rule 2 — but,
+unlike GitHubRepository, does NOT set an ownerReference on it, so rule 9
+(avoid ownerReferences between these resources) still holds here.
+
+Reasoning: a ScaffoldRequest is an audit record of a one-time action
+("which template/version produced this repo's initial commit, and what
+commit resulted") rather than a live-managed resource. It should survive
+even if the Component that triggered it is later deleted — especially
+since deleting Component already cascade-deletes the real GitHub
+repository via the GitHubRepository exception above. Tying
+ScaffoldRequest's lifecycle to Component via ownerReference would delete
+that provenance record at exactly the moment (Component/repo deletion)
+it's most useful to keep.
+
+Mechanics:
+
+- Component's own controller resolves componentName/repositoryName/
+  owner/template/version once (from Component.spec and the already-Ready
+  GitHubRepository XR) and writes them directly into
+  ScaffoldRequest.spec — the ScaffoldRequest is self-contained. The
+  scaffold-operator controller that executes it never reads Component;
+  everything it needs is already in spec.
+- No ownerReference is set from Component to ScaffoldRequest.
+- ScaffoldRequest still carries spec.componentRef.name and the
+  platform.taskapp.io/component label, same as every other related
+  resource (rule 5/7) — componentRef here is informational
+  correlation/provenance only, not an execution input.
+- Component's controller creates at most one ScaffoldRequest per
+  Component (deterministic 1:1 naming) and never re-enters once its own
+  Scaffolded condition is True — no re-scaffolding or drift correction,
+  unlike the continuous reconciliation GitHubRepository gets.
+
+Consequence — read before relying on this:
+
+  kubectl delete component/payments
+        |
+        v  Kubernetes garbage collection cascades via ownerReference
+  GitHubRepository/payments (XR) is deleted, and therefore the real
+  GitHub repository — same as the OWNERSHIP EXCEPTION above
+        |
+  ScaffoldRequest/payments is NOT deleted — no ownerReference exists to
+  cascade through. It remains as a standalone historical record (which
+  template/version scaffolded the now-deleted repo, and its initial
+  commit SHA) until someone deletes it directly.
+
+This is intentional: the repo and the record of how it was created have
+different appropriate lifecycles. If this ever needs to change, the fix
+is an explicit TTL/GC policy on ScaffoldRequest — not adding an
+ownerReference, which would just re-couple the two lifecycles this
+exception is deliberately keeping apart.
 
 
 NAMING NOTE
