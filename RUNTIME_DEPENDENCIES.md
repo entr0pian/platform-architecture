@@ -29,6 +29,47 @@ that are easy to accidentally merge:
 | Capability — the chart knows how to wire a database Secret into the pod | **Scaffolder** (`platform-scaffolds`) | Once, at scaffold time |
 | Enablement — this environment's deployment actually turns it on | **Release CR** + **Release controller** | Per environment, any time after |
 
+## Database Connection Secret Contract
+
+Before specifying the chart, the Secret it consumes needs a fixed shape.
+Whatever provisions a database — today's `RDSInstance` Crossplane
+composition in `helm-charts/crossplane-compositions`, a future CloudSQL
+composition, or an ESO-synced externally managed secret — **MUST publish
+the connection Secret with exactly these five keys**:
+
+| Secret key | Meaning |
+|---|---|
+| `endpoint` | Database host/address |
+| `port` | Database port |
+| `username` | Connection username |
+| `password` | Connection password |
+| `dbname` | Database/schema name |
+
+in a Secret named `<database-name>-database-connection-details`, in the
+same namespace as the consuming workload (Secrets are namespace-scoped;
+`secretKeyRef` cannot reach across namespaces).
+
+This isn't a new invention — it's already the shape the RDS composition's
+`connection-secret` `Object` resource republishes into, and the shape
+`backend-operator` already reads via its `secretKeyRefEnv` helper
+(`internal/controller/backend_controller.go`). This document promotes it
+from "one composition's implementation detail" to a **platform contract**:
+any current or future database-provisioning path is free to change
+everything about *how* it provisions the underlying database (engine,
+cloud, module version) — it is never free to change *what it publishes*.
+The contract is enforced at exactly one layer, the
+Database-provisioning composition/controller — nothing downstream
+(scaffolded chart, Release controller, ApplicationSet) is ever touched
+when a provisioner changes, as long as the contract holds. A manually
+created Secret (e.g. for local/kind development) must conform to the same
+five keys to be a valid stand-in.
+
+Other runtime bindings get their own contract, not this one — a `redis`
+or `kafka` connection Secret has a different natural shape (no `dbname`,
+possibly a different auth model). "One fixed, documented shape per
+binding type, owned by whatever provisions that binding" is the pattern;
+the five keys above are specifically the database one.
+
 ## Scaffolded chart
 
 The scaffolder generates the chart with database support present but
@@ -41,17 +82,56 @@ database:
   secretName: ""
 ```
 
-The chart already knows how to expose the database Secret to the
-application pod once `database.enabled` is set:
+The chart maps the contract's five keys onto the application's own
+env var names — this mapping is an application concern (what does
+`payments`' code actually call these things?), so it belongs in the
+chart, not in the contract:
 
 ```yaml
 # chart/templates/deployment.yaml
-{{- if .Values.database.enabled }}
-envFrom:
-  - secretRef:
-      name: {{ .Values.database.secretName }}
-{{- end }}
+        {{- if .Values.database.enabled }}
+          env:
+            - name: DB_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.secretName }}
+                  key: endpoint
+            - name: DB_PORT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.secretName }}
+                  key: port
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.secretName }}
+                  key: username
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.secretName }}
+                  key: password
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.secretName }}
+                  key: dbname
+        {{- end }}
 ```
+
+Explicit `secretKeyRef` per variable, not a blanket `envFrom`, on
+purpose: `envFrom` would import the Secret's own key names (`endpoint`,
+`password`, ...) verbatim as env vars, which don't match what application
+code actually reads. The five `key:` values above are fixed by the
+contract and never change; the five `name:` values are the one thing a
+different scaffold template (a different language's env var conventions)
+would ever need to change.
+
+If this five-line block gets copy-pasted into enough scaffolded charts,
+promote it to a shared Helm named template
+(`{{ include "platform.databaseEnv" . }}` in `_helpers.tpl`) — same
+visibility for anyone reading the rendered chart, no per-chart drift risk.
+Not required for a first version.
 
 The scaffolder's job stops here — it makes the application *capable* of
 consuming a database connection. It does not imply a database exists, and
@@ -86,7 +166,12 @@ The Release controller resolves this platform-level intent and updates
 the GitOps repository Argo CD watches — it is the only writer that
 translates Release intent into Helm values; nothing upstream of it needs
 to know Helm exists, and nothing downstream of it needs to know what a
-`Release` is.
+`Release` is. Resolving `database.ref` is not a string echo: `ref` names
+a `Database` CR, and the controller writes *that Database's* published
+connection-secret name (per the contract above,
+`<database-name>-database-connection-details`) into `secretName` — so
+`values-dev.yaml` never has to guess the naming convention its own
+provisioner used.
 
 ## GitOps file layout
 
@@ -122,7 +207,7 @@ image:
 
 database:
   enabled: true
-  secretName: payments-db
+  secretName: payments-db-database-connection-details
 ```
 
 The ApplicationSet reads `dev.yaml` and passes `values-dev.yaml` straight
@@ -134,12 +219,13 @@ as a quoted string inside another YAML file.
 
 ```mermaid
 flowchart TD
-    R["Release CR<br/>payments-dev"] -->|reconciled by| RC["Release controller"]
-    RC -->|writes| GF["components/payments/<br/>dev.yaml + values-dev.yaml"]
+    R["Release CR<br/>payments-dev<br/>database.ref: payments-db"] -->|reconciled by| RC["Release controller"]
+    DB["Database CR<br/>payments-db"] -.->|resolved by| RC
+    RC -->|writes secretName| GF["components/payments/<br/>dev.yaml + values-dev.yaml"]
     GF -->|read by| AS["ApplicationSet"]
     AS -->|chartPath + valuesFile| HC["payments Helm chart"]
-    HC -->|renders| DEP["Deployment"]
-    DEP -->|envFrom secretRef| SEC[("database Secret<br/>payments-db")]
+    HC -->|renders 5x secretKeyRef| DEP["Deployment"]
+    DEP -->|DB_HOST, DB_PORT, DB_USER,<br/>DB_PASSWORD, DB_NAME| SEC[("payments-db-database-<br/>connection-details<br/>(endpoint/port/username/<br/>password/dbname)")]
 ```
 
 ```mermaid
@@ -153,11 +239,12 @@ sequenceDiagram
 
     Dev->>Rel: apply Release (database.enabled=true, ref=payments-db)
     RC->>Rel: watch
-    RC->>Git: write components/payments/values-dev.yaml<br/>(database.enabled: true, secretName: payments-db)
+    RC->>RC: resolve ref → Database/payments-db's<br/>connection-secret name (the contract)
+    RC->>Git: write components/payments/values-dev.yaml<br/>(database.enabled: true,<br/>secretName: payments-db-database-connection-details)
     ACD->>Git: read dev.yaml + values-dev.yaml
     ACD->>Chart: helm template --values values-dev.yaml
-    Chart->>Chart: render envFrom secretRef
-    Note over Chart: pod picks up payments-db Secret
+    Chart->>Chart: render 5x secretKeyRef<br/>(endpoint→DB_HOST, port→DB_PORT, ...)
+    Note over Chart: pod picks up real DB credentials
 ```
 
 The controller owns the *translation* step only (Release intent → Helm
@@ -176,25 +263,31 @@ spec, the controller's field mapping, and the chart's own template grow:
 # values-dev.yaml, further down the roadmap
 database:
   enabled: true
-  secretName: payments-db
+  secretName: payments-db-database-connection-details
 
 redis:
   enabled: true
-  secretName: payments-redis
+  secretName: payments-redis-connection-details
 
 kafka:
   enabled: true
-  secretName: payments-kafka
+  secretName: payments-kafka-connection-details
 
 queue:
   enabled: false
 ```
 
 Each binding follows the identical `enabled` + `secretName` (or
-`ref`-resolved-to-`secretName`) shape, so the chart-side pattern
-(`{{- if .Values.<binding>.enabled }}`) and the controller-side pattern
-(resolve `ref` → write `secretName`) are copy-paste, not bespoke, per
-binding.
+`ref`-resolved-to-`secretName`) shape at the Release/values-file level, so
+the chart-side pattern (`{{- if .Values.<binding>.enabled }}`) and the
+controller-side pattern (resolve `ref` → write `secretName`) are
+copy-paste, not bespoke, per binding. What's *not* copy-paste is the
+Secret's own key names inside `secretName` — `redis` and `kafka` each need
+their own documented contract (own table of keys, own provisioning-side
+"MUST publish exactly these"), the same way the Database Connection
+Secret Contract section above pins down `database`'s five keys. Skipping
+that step per binding is exactly how the chart ends up silently coupled
+to one provisioner's field names again.
 
 ## Design rationale
 
@@ -247,13 +340,26 @@ discovering by surprise mid-implementation:
   name, `PLATFORM_API_ARCHITECTURE.md`'s references to `ComponentDeployment`
   should be reconciled with it so the two docs don't describe what reads
   as two different resources.
+- **The Database Connection Secret Contract formalizes an existing,
+  working pattern rather than inventing one.** `helm-charts/crossplane-compositions`'
+  `RDSInstance` composition already republishes AWS's raw RDS connection
+  info into an `endpoint`/`port`/`username`/`password`/`dbname`-shaped
+  Secret (its `connection-secret` `Object` resource), and
+  `backend-operator` already consumes exactly that shape via
+  `secretKeyRefEnv`, remapping it to `DB_HOST`/`DB_PORT`/`DB_USER`/
+  `DB_PASSWORD`/`DB_NAME` in `internal/controller/backend_controller.go`.
+  What's new here is only naming that shape a **contract** every current
+  and future database-provisioning path must honor, instead of it being
+  one composition's private implementation detail that a scaffolded
+  chart would otherwise have to reverse-engineer.
 
 ## Responsibilities summary
 
 | Layer | Owns |
 |---|---|
+| **Database composition/controller** | Provisions the real database, publishes its connection Secret in the fixed contract shape — never anything else |
 | **Scaffolder** | Defines the supported runtime integration points in the Helm chart, disabled by default |
 | **Release CR** | Expresses which runtime dependencies are enabled, for a specific component + environment |
-| **Release controller** | Resolves that intent, writes the corresponding values into `values-<environment>.yaml` |
+| **Release controller** | Resolves that intent (including `ref` → the provisioner's actual `secretName`), writes the corresponding values into `values-<environment>.yaml` |
 | **ApplicationSet** | Reads deployment metadata, passes the adjacent values file straight to Helm |
-| **Helm chart** | Converts values into Kubernetes config — Secret references, environment variables |
+| **Helm chart** | Maps the contract's fixed Secret keys onto the application's own env var names |
