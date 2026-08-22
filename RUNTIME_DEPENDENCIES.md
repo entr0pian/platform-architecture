@@ -190,6 +190,7 @@ chart lives, nothing about what's inside it:
 ```yaml
 component: payments
 environment: dev
+namespace: default
 
 source:
   repoURL: https://github.com/entr0pian/payments
@@ -198,6 +199,12 @@ source:
 
 valuesFile: values-dev.yaml
 ```
+
+(`namespace` isn't in the original sketch of this file but has to live
+somewhere — it's an onboarding-time identity fact like `repoURL`/
+`chartPath`, not something that changes per deploy, so it belongs here
+and not in `values-dev.yaml`, same as `catalog/<service>/<env>.yaml`'s
+`namespace` field today.)
 
 `values-dev.yaml` is a real Helm values file, not a wrapper around one:
 
@@ -214,6 +221,180 @@ The ApplicationSet reads `dev.yaml` and passes `values-dev.yaml` straight
 through to Helm as a values file (`helm.valueFiles`) — it never merges or
 reconstructs values field by field, and never holds a YAML values block
 as a quoted string inside another YAML file.
+
+## ApplicationSet reshape
+
+`argocd`'s real `apps/templates/catalog-appset.yaml` today — for reference,
+fetched from `main`:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: taskapp-catalog
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - matrix:
+        generators:
+          - merge:
+              mergeKeys:
+                - name
+              generators:
+                - git:
+                    repoURL: "https://github.com/entr0pian/application-repositories.git"
+                    revision: main
+                    files:
+                      - path: "catalog/*/*.yaml"
+                - git:
+                    repoURL: "https://github.com/entr0pian/application-repositories.git"
+                    revision: main
+                    files:
+                      - path: "values/*/*.yaml"
+          - clusters:
+              selector:
+                matchLabels:
+                  environment: "{{ trimSuffix \".yaml\" .path.filename }}"
+  template:
+    metadata:
+      name: "{{.name}}"
+      namespace: argocd
+      annotations:
+        argocd.argoproj.io/sync-wave: "5"
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: default
+      source:
+        repoURL: "{{.repoURL}}"
+        targetRevision: "{{.targetRevision}}"
+        path: "{{.chartPath}}"
+        helm:
+          releaseName: "{{.path.basename}}"
+          values: "{{.values}}"
+      destination:
+        server: "{{.server}}"
+        namespace: "{{.namespace}}"
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+```
+
+Three things about it are specific to the `catalog/`+`values/` split layout
+and don't carry over to `components/<name>/{<env>.yaml,values-<env>.yaml}`:
+a `merge` generator joining two separate globs by a `name` key each file
+must carry explicitly, a single-source `Application` (chart and values
+live in the same repo today), and `helm.values` as a *templated string* —
+the YAML-in-YAML this whole design avoids. Here's the same ApplicationSet
+reshaped for the new layout:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: taskapp-catalog
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - matrix:
+        generators:
+          - git:
+              repoURL: "https://github.com/entr0pian/application-repositories.git"
+              revision: main
+              files:
+                - path: "components/*/*.yaml"
+          - clusters:
+              selector:
+                matchLabels:
+                  environment: "{{ trimSuffix \".yaml\" .path.filename }}"
+  template:
+    metadata:
+      name: "{{ .path.basename }}-{{ trimSuffix \".yaml\" .path.filename }}"
+      namespace: argocd
+      annotations:
+        argocd.argoproj.io/sync-wave: "5"
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: default
+      sources:
+        - repoURL: "{{ .source.repoURL }}"
+          targetRevision: "{{ .source.targetRevision }}"
+          path: "{{ .source.chartPath }}"
+          helm:
+            releaseName: "{{ .path.basename }}"
+            valueFiles:
+              - "$values/components/{{ .path.basename }}/{{ .valuesFile }}"
+        - repoURL: "https://github.com/entr0pian/application-repositories.git"
+          targetRevision: main
+          ref: values
+      destination:
+        server: "{{.server}}"
+        namespace: "{{.namespace}}"
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+```
+
+What changed, and why each change is forced rather than stylistic:
+
+- **One `git` generator instead of a `merge` of two.** `components/*/*.yaml`
+  only needs to enumerate the identity files (`dev.yaml`, `prod.yaml`,
+  ...) — `values-dev.yaml` is referenced by relative path from inside the
+  matched file's own directory, not joined as a separate generator input.
+  This also sidesteps a real bug in today's `merge` generator, documented
+  in `argocd`'s own README: it does a flat top-level key lookup, not a
+  nested-path walk, so every file needs an explicit flat `name: <svc>-<env>`
+  field purely to be a valid join key — a structural workaround for the
+  generator, not a fact about the deployment. No merge, no workaround
+  field needed.
+- **`sources` (plural) instead of `source`.** The chart lives in the
+  component's own repo (`payments`); the values file lives in
+  `application-repositories`. A single-source `Application` can't
+  reference a values file from a different repo at all — this needs Argo
+  CD's multi-source `Application` (`spec.sources[]`, one entry `ref:
+  values`, the chart's `helm.valueFiles` pointing at it via `$values/...`).
+  This is a real prerequisite to verify against the deployed Argo CD
+  version, not just a template rewrite — multi-source `Application`s
+  need Argo CD ≥ 2.6.
+- **`helm.valueFiles` instead of `helm.values`.** A real file reference,
+  resolved by Argo CD/Helm directly from `application-repositories` at
+  sync time — not a Go-template string holding a YAML block, so nothing
+  needs escaping and there's no `values: |` wrapper to strip.
+- **Application name is computed, not read from a `name:` field.**
+  `{{ .path.basename }}-{{ trimSuffix ".yaml" .path.filename }}` reproduces
+  `payments-dev` from the file path alone, matching the Release CR's own
+  naming (`payments-dev`) without a redundant field to keep in sync.
+
+Two things worth flagging before this gets built, not just template
+syntax:
+
+- **`components/*/*.yaml` also matches `values-dev.yaml` itself** — it's
+  in the same directory as `dev.yaml` and fits the same two-segment glob.
+  This is harmless, not accidental-safe: `values-dev.yaml`'s own filename
+  trims to environment `"values-dev"`, which matches no real cluster's
+  `environment` label, so the outer `matrix`'s `clusters` generator drops
+  that combination before it ever reaches the template — zero Applications
+  generated from it. Worth a one-line comment in the real file so the next
+  person doesn't "fix" the glob.
+- **A `values-<env>.yaml` that doesn't exist yet is not "no overrides,"
+  it's a sync error.** Today's `values: ""` default (an empty string,
+  always present) means a service with no paired `values/` file just
+  gets no overrides — safe by construction. `valueFiles` has no such
+  fallback: if `dev.yaml` exists but `values-dev.yaml` doesn't yet (e.g.
+  a service onboarded before its first `Release` ever ran), Helm fails to
+  resolve the referenced file and the `Application` goes unhealthy. Either
+  onboarding must always create an initial `values-<env>.yaml` alongside
+  `dev.yaml` (even if near-empty), or the Release controller must be the
+  thing that creates `dev.yaml` in the first place — so the two files are
+  never allowed to exist independently. This needs a decision before
+  implementation, not after.
 
 ## End-to-end flow
 
