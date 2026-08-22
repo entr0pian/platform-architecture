@@ -280,6 +280,7 @@ Supporting cluster infrastructure, deployed the same GitOps way through the
 ## Roadmap
 
 - **Release API** (`ComponentDeployment` or similar) to replace hand-edited `values/*.yaml` files
+  — design in [`RUNTIME_DEPENDENCIES.md`](./RUNTIME_DEPENDENCIES.md)
 - **Onboarding automation** — close the gap between a scaffolded repo and its `application-repositories` entry
 - **Backstage integration** — real catalog entities backed by `Component`, Kubernetes plugin wired to live objects
 - **More scaffold templates** beyond `golang-service`
@@ -294,6 +295,9 @@ Supporting cluster infrastructure, deployed the same GitOps way through the
 - [`PLATFORM_API_ARCHITECTURE.md`](./PLATFORM_API_ARCHITECTURE.md) — the full `Component`
   resource model: relationship rules, the ownership/creation exceptions, and their
   cascade-delete consequences
+- [`RUNTIME_DEPENDENCIES.md`](./RUNTIME_DEPENDENCIES.md) — design for the `Release` API:
+  how scaffolded charts carry disabled-by-default runtime bindings (database, and later
+  redis/kafka/queue) that a `Release` CR enables per environment
 - [`platform-scaffolds`](https://github.com/entr0pian/platform-scaffolds) — scaffold
   manifest format and the templates it ships
 - [`application-repositories`](https://github.com/entr0pian/application-repositories) —
