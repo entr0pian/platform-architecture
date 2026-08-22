@@ -31,11 +31,11 @@ that are easy to accidentally merge:
 
 ## Database Connection Secret Contract
 
-Before specifying the chart, the Secret it consumes needs a fixed shape.
-Whatever provisions a database — today's `RDSInstance` Crossplane
-composition in `helm-charts/crossplane-compositions`, a future CloudSQL
-composition, or an ESO-synced externally managed secret — **MUST publish
-the connection Secret with exactly these five keys**:
+Before specifying the chart, the Secret it consumes needs a fixed *shape*
+— not a fixed *name*. Whatever provisions a database — today's
+`RDSInstance` Crossplane composition in `helm-charts/crossplane-compositions`,
+a future CloudSQL composition, or an ESO-synced externally managed secret
+— **MUST publish a connection Secret with exactly these five keys**:
 
 | Secret key | Meaning |
 |---|---|
@@ -45,30 +45,84 @@ the connection Secret with exactly these five keys**:
 | `password` | Connection password |
 | `dbname` | Database/schema name |
 
-in a Secret named `<database-name>-database-connection-details`, in the
-same namespace as the consuming workload (Secrets are namespace-scoped;
-`secretKeyRef` cannot reach across namespaces).
+The contract stops at the keys. It does **not** mandate a naming
+convention such as `<database-name>-database-connection-details` — a
+provisioner is free to name the Secret however its own tooling prefers.
+What it must do instead is publish a pointer to that Secret through
+`Database.status`:
 
-This isn't a new invention — it's already the shape the RDS composition's
-`connection-secret` `Object` resource republishes into, and the shape
-`backend-operator` already reads via its `secretKeyRefEnv` helper
-(`internal/controller/backend_controller.go`). This document promotes it
-from "one composition's implementation detail" to a **platform contract**:
-any current or future database-provisioning path is free to change
-everything about *how* it provisions the underlying database (engine,
-cloud, module version) — it is never free to change *what it publishes*.
-The contract is enforced at exactly one layer, the
-Database-provisioning composition/controller — nothing downstream
-(scaffolded chart, Release controller, ApplicationSet) is ever touched
-when a provisioner changes, as long as the contract holds. A manually
-created Secret (e.g. for local/kind development) must conform to the same
-five keys to be a valid stand-in.
+```yaml
+apiVersion: platform.taskapp.io/v1alpha1
+kind: Database
+metadata:
+  name: payments-db
+  labels:
+    platform.taskapp.io/component: payments
+spec:
+  componentRef:
+    name: payments
+status:
+  connectionSecretRef:
+    name: payments-db-connection
+    namespace: payments
+```
 
-Other runtime bindings get their own contract, not this one — a `redis`
-or `kafka` connection Secret has a different natural shape (no `dbname`,
-possibly a different auth model). "One fixed, documented shape per
-binding type, owned by whatever provisions that binding" is the pattern;
-the five keys above are specifically the database one.
+> A Database provisioner is free to choose how the Secret is named, but
+> it MUST publish a Secret reference through `Database.status.connectionSecretRef`,
+> and the referenced Secret MUST conform to the database connection Secret
+> key contract.
+
+This is a deliberate departure from naming-convention-as-contract: a
+fixed name string is itself an implicit coupling — the moment two
+provisioners disagree on it, or one needs to change it, every consumer
+that reconstructs the name from a pattern breaks silently, with no error
+until a pod fails to start. A `status` field is the platform's own
+mechanism for "here is where the thing you asked for actually ended up,"
+and it's exactly how Crossplane XRs already report where their own
+composed resources landed — reusing that mechanism here is a smaller,
+more consistent addition than inventing a naming rule everything else has
+to honor forever.
+
+Namespace is part of the same problem. A Kubernetes `secretKeyRef` cannot
+reach across namespaces, so the Secret named in `connectionSecretRef`
+**must already be sitting in the workload's own namespace** by the time a
+Release enables it — nothing in this flow copies Secrets between
+namespaces. That responsibility belongs to whatever creates the Secret:
+the Database-provisioning composition/controller must publish (or
+republish — the same way the RDS composition's `connection-secret`
+`Object` resource already does today) directly into the target
+namespace, never into some shared or provider-internal one.
+`Database.status.connectionSecretRef.namespace` is therefore not
+free-form — it must equal the environment's own `namespace` (the same
+value `environments/<env>.yaml` declares below), and the Release
+controller should treat a mismatch as a hard error rather than writing a
+`secretName` that can never actually resolve at runtime.
+
+None of this is a new invention for the *keys* — it's already the shape
+the RDS composition's `connection-secret` `Object` resource republishes
+into, and the shape `backend-operator` already reads via its
+`secretKeyRefEnv` helper (`internal/controller/backend_controller.go`).
+This document promotes that key shape from "one composition's
+implementation detail" to a **platform contract**. The Secret's *name*
+was never worth standardizing the same way: provisioners already
+disagree on naming today (Crossplane's own internal connection secret
+vs. the republished app-facing one carry different names in the same
+composition), and forcing one convention onto every provisioner just
+relocates the coupling from "the chart knows the shape" (fine,
+documented, stable) to "the chart knows the name" (a string every
+current and future provisioner would have to agree to forever).
+`backend-operator` itself hardcodes exactly this kind of naming
+convention today (`connSecretName()` computes `{rdsXRName}-database-connection-details`
+directly, rather than reading it from anywhere) — a reasonable choice
+when there was only ever one provisioner, but precisely the coupling
+`Database.status.connectionSecretRef` is meant to remove going forward.
+
+Other runtime bindings get their own key contract, not this one — a
+`redis` or `kafka` connection Secret has a different natural shape (no
+`dbname`, possibly a different auth model). "One fixed, documented key
+shape per binding type, resolved through that binding's own resource's
+status, owned by whatever provisions it" is the pattern; the five keys
+above are specifically the database one.
 
 ## Scaffolded chart
 
@@ -125,7 +179,11 @@ purpose: `envFrom` would import the Secret's own key names (`endpoint`,
 code actually reads. The five `key:` values above are fixed by the
 contract and never change; the five `name:` values are the one thing a
 different scaffold template (a different language's env var conventions)
-would ever need to change.
+would ever need to change. Note that `.Values.database.secretName` is
+just a plain string by the time it reaches the chart — whatever
+`Database.status.connectionSecretRef.name` actually was gets resolved
+upstream, by the Release controller (see [Release CR](#release-cr)
+below); the chart never looks the name up itself.
 
 If this five-line block gets copy-pasted into enough scaffolded charts,
 promote it to a shared Helm named template
@@ -142,7 +200,11 @@ it does not reach into any environment's deployment config.
 Database enablement is expressed later, per environment, through the
 Release API — following the same `spec.componentRef.name` correlation
 rule as every other related resource in
-[`PLATFORM_API_ARCHITECTURE.md`](./PLATFORM_API_ARCHITECTURE.md#authoritative-relationship):
+[`PLATFORM_API_ARCHITECTURE.md`](./PLATFORM_API_ARCHITECTURE.md#authoritative-relationship).
+Runtime dependencies live under a single `spec.bindings` field, not as
+top-level `spec` fields — this is the stable namespace the API grows into
+as more binding types (`redis`, `kafka`, `queue`, ...) get added, without
+`Release`'s own spec shape changing every time one does:
 
 ```yaml
 apiVersion: platform.taskapp.io/v1alpha1
@@ -157,56 +219,93 @@ spec:
   environment: dev
   version: 1.0.0
 
-  database:
-    enabled: true
-    ref: payments-db
+  bindings:
+    database:
+      enabled: true
+      ref: payments-db
 ```
 
 The Release controller resolves this platform-level intent and updates
 the GitOps repository Argo CD watches — it is the only writer that
 translates Release intent into Helm values; nothing upstream of it needs
 to know Helm exists, and nothing downstream of it needs to know what a
-`Release` is. Resolving `database.ref` is not a string echo: `ref` names
-a `Database` CR, and the controller writes *that Database's* published
-connection-secret name (per the contract above,
-`<database-name>-database-connection-details`) into `secretName` — so
-`values-dev.yaml` never has to guess the naming convention its own
-provisioner used.
+`Release` is.
+
+Resolving `spec.bindings.database.ref` is a lookup chain, never a string
+transform:
+
+```text
+Release.spec.bindings.database.ref
+        ↓
+Database CR
+        ↓
+Database.status.connectionSecretRef
+        ↓
+values-<env>.yaml database.secretName
+```
+
+`ref: payments-db` names a `Database` CR — the controller `GET`s
+`Database/payments-db`, reads its `status.connectionSecretRef.name`
+(and verifies `.namespace` matches the target environment's own
+`namespace`, per the contract above), and writes *that* string into
+`secretName`. **The Release controller must never reconstruct or guess
+the Secret name from the `Database` resource's own name** —
+`ref: payments-db` and `secretName: payments-db-connection` are
+deliberately different strings throughout this document to make that
+point concrete: nothing about `payments-db-connection` is derivable from
+`payments-db` without actually reading `Database.status`.
 
 ## GitOps file layout
 
-Each component/environment pair gets two adjacent files:
+Each component/environment pair gets two files, in two different
+subdirectories — not two adjacently-named files in one directory:
 
 ```text
 components/
 └── payments/
-    ├── dev.yaml
-    └── values-dev.yaml
+    ├── environments/
+    │   ├── dev.yaml
+    │   └── prod.yaml
+    └── values/
+        ├── dev.yaml
+        └── prod.yaml
 ```
 
-`dev.yaml` carries deployment metadata for the ApplicationSet — where the
-chart lives, nothing about what's inside it:
+The split isn't cosmetic — it's what lets the ApplicationSet's generator
+glob target deployment metadata *only*, structurally, rather than
+matching a values file it then has to be trusted not to act on (see
+[ApplicationSet reshape](#applicationset-reshape) below). The invariant
+to keep in mind everywhere else in this document:
+
+```text
+components/<component>/environments/<environment>.yaml   → consumed by the ApplicationSet generator
+components/<component>/values/<environment>.yaml         → consumed by Helm
+```
+
+The values file must never itself be treated as a generator input.
+
+`components/payments/environments/dev.yaml` carries deployment metadata
+for the ApplicationSet — where the chart lives, nothing about what's
+inside it:
 
 ```yaml
 component: payments
 environment: dev
-namespace: default
+namespace: payments
 
 source:
   repoURL: https://github.com/entr0pian/payments
   targetRevision: main
   chartPath: chart
-
-valuesFile: values-dev.yaml
 ```
 
-(`namespace` isn't in the original sketch of this file but has to live
-somewhere — it's an onboarding-time identity fact like `repoURL`/
-`chartPath`, not something that changes per deploy, so it belongs here
-and not in `values-dev.yaml`, same as `catalog/<service>/<env>.yaml`'s
-`namespace` field today.)
+There's no `valuesFile` field pointing at the paired values file — the
+path is a pure structural convention (same component, same environment,
+fixed `values/` subdirectory), so the ApplicationSet derives it without
+needing to read it out of the metadata file first.
 
-`values-dev.yaml` is a real Helm values file, not a wrapper around one:
+`components/payments/values/dev.yaml` is a real Helm values file, not a
+wrapper around one:
 
 ```yaml
 image:
@@ -214,13 +313,14 @@ image:
 
 database:
   enabled: true
-  secretName: payments-db-database-connection-details
+  secretName: payments-db-connection
 ```
 
-The ApplicationSet reads `dev.yaml` and passes `values-dev.yaml` straight
-through to Helm as a values file (`helm.valueFiles`) — it never merges or
-reconstructs values field by field, and never holds a YAML values block
-as a quoted string inside another YAML file.
+The ApplicationSet reads `environments/dev.yaml` for metadata and passes
+`values/dev.yaml` straight through to Helm as a values file
+(`helm.valueFiles`) — it never merges or reconstructs values field by
+field, and never holds a YAML values block as a quoted string inside
+another YAML file.
 
 ## ApplicationSet reshape
 
@@ -284,7 +384,7 @@ spec:
 ```
 
 Three things about it are specific to the `catalog/`+`values/` split layout
-and don't carry over to `components/<name>/{<env>.yaml,values-<env>.yaml}`:
+and don't carry over to `components/<name>/{environments,values}/<env>.yaml`:
 a `merge` generator joining two separate globs by a `name` key each file
 must carry explicitly, a single-source `Application` (chart and values
 live in the same repo today), and `helm.values` as a *templated string* —
@@ -307,14 +407,14 @@ spec:
               repoURL: "https://github.com/entr0pian/application-repositories.git"
               revision: main
               files:
-                - path: "components/*/*.yaml"
+                - path: "components/*/environments/*.yaml"
           - clusters:
               selector:
                 matchLabels:
-                  environment: "{{ trimSuffix \".yaml\" .path.filename }}"
+                  environment: "{{ .environment }}"
   template:
     metadata:
-      name: "{{ .path.basename }}-{{ trimSuffix \".yaml\" .path.filename }}"
+      name: "{{ index .path.segments 1 }}-{{ .environment }}"
       namespace: argocd
       annotations:
         argocd.argoproj.io/sync-wave: "5"
@@ -327,9 +427,9 @@ spec:
           targetRevision: "{{ .source.targetRevision }}"
           path: "{{ .source.chartPath }}"
           helm:
-            releaseName: "{{ .path.basename }}"
+            releaseName: "{{ index .path.segments 1 }}"
             valueFiles:
-              - "$values/components/{{ .path.basename }}/{{ .valuesFile }}"
+              - "$values/components/{{ index .path.segments 1 }}/values/{{ .environment }}.yaml"
         - repoURL: "https://github.com/entr0pian/application-repositories.git"
           targetRevision: main
           ref: values
@@ -344,69 +444,94 @@ spec:
 
 What changed, and why each change is forced rather than stylistic:
 
-- **One `git` generator instead of a `merge` of two.** `components/*/*.yaml`
+- **One `git` generator instead of a `merge` of two.** `components/*/environments/*.yaml`
   only needs to enumerate the identity files (`dev.yaml`, `prod.yaml`,
-  ...) — `values-dev.yaml` is referenced by relative path from inside the
-  matched file's own directory, not joined as a separate generator input.
-  This also sidesteps a real bug in today's `merge` generator, documented
-  in `argocd`'s own README: it does a flat top-level key lookup, not a
+  ...) — the paired values file is referenced by a structural path
+  convention, not joined as a separate generator input. This also
+  sidesteps a real bug in today's `merge` generator, documented in
+  `argocd`'s own README: it does a flat top-level key lookup, not a
   nested-path walk, so every file needs an explicit flat `name: <svc>-<env>`
   field purely to be a valid join key — a structural workaround for the
   generator, not a fact about the deployment. No merge, no workaround
   field needed.
-- **`sources` (plural) instead of `source`.** The chart lives in the
-  component's own repo (`payments`); the values file lives in
-  `application-repositories`. A single-source `Application` can't
-  reference a values file from a different repo at all — this needs Argo
-  CD's multi-source `Application` (`spec.sources[]`, one entry `ref:
-  values`, the chart's `helm.valueFiles` pointing at it via `$values/...`).
-  This is a real prerequisite to verify against the deployed Argo CD
-  version, not just a template rewrite — multi-source `Application`s
-  need Argo CD ≥ 2.6.
-- **`helm.valueFiles` instead of `helm.values`.** A real file reference,
-  resolved by Argo CD/Helm directly from `application-repositories` at
-  sync time — not a Go-template string holding a YAML block, so nothing
-  needs escaping and there's no `values: |` wrapper to strip.
+- **The generator glob targets metadata files only, by construction.**
+  `files: [{path: "components/*/environments/*.yaml"}]` cannot match
+  anything under a sibling `components/<name>/values/` directory — the
+  two file kinds live at genuinely different paths, not just differently
+  *named* paths in the same directory.
+- **Component name comes from `{{ index .path.segments 1 }}`, not
+  `.path.basename`.** For a nested path like
+  `components/payments/environments/dev.yaml`, `.path.basename` — the
+  directory *immediately* containing the file — resolves to
+  `"environments"`, not `"payments"`. That field only picked out the
+  component correctly in the old, shallower `catalog/<service>/<env>.yaml`
+  layout; it doesn't survive adding a directory level. `.path.segments`
+  is the indexed list of path components (`["components", "payments",
+  "environments"]` for this file's directory, in `goTemplate: true`
+  mode); segment `1` is always the component name, however deep
+  `environments/`/`values/` nest things beneath it.
+- **Cluster matching reads `.environment` directly** — the file's own
+  declared field — instead of re-deriving it from the filename via
+  `trimSuffix ".yaml" .path.filename`. Now that `environment: dev` is a
+  guaranteed field in every `environments/<env>.yaml` (see
+  [GitOps file layout](#gitops-file-layout) above), trusting the field is
+  strictly more robust than re-parsing it from the filename a second
+  time — the two could only diverge if a file were misnamed relative to
+  its own declared `environment`, which is exactly the class of bug
+  reading the field avoids.
+- **`sources` (plural) instead of `source`, and `helm.valueFiles`
+  instead of `helm.values`.** The chart lives in the component's own repo
+  (`payments`); the values file lives in `application-repositories`. A
+  single-source `Application` can't reference a values file from a
+  different repo at all — this needs Argo CD's multi-source `Application`
+  (`spec.sources[]`, one entry `ref: values`, the chart's
+  `helm.valueFiles` pointing at it via `$values/...`), and a real file
+  reference instead of a Go-template string holding a YAML block. This is
+  a real prerequisite to verify against the deployed Argo CD version, not
+  just a template rewrite — multi-source `Application`s need Argo CD ≥
+  2.6.
 - **Application name is computed, not read from a `name:` field.**
-  `{{ .path.basename }}-{{ trimSuffix ".yaml" .path.filename }}` reproduces
-  `payments-dev` from the file path alone, matching the Release CR's own
-  naming (`payments-dev`) without a redundant field to keep in sync.
+  `{{ index .path.segments 1 }}-{{ .environment }}` reproduces
+  `payments-dev` from the file's path and content alone, matching the
+  Release CR's own naming (`payments-dev`) without a redundant field to
+  keep in sync.
 
 Two things worth flagging before this gets built, not just template
 syntax:
 
-- **`components/*/*.yaml` also matches `values-dev.yaml` itself** — it's
-  in the same directory as `dev.yaml` and fits the same two-segment glob.
-  This is harmless, not accidental-safe: `values-dev.yaml`'s own filename
-  trims to environment `"values-dev"`, which matches no real cluster's
-  `environment` label, so the outer `matrix`'s `clusters` generator drops
-  that combination before it ever reaches the template — zero Applications
-  generated from it. Worth a one-line comment in the real file so the next
-  person doesn't "fix" the glob.
-- **A `values-<env>.yaml` that doesn't exist yet is not "no overrides,"
+- **The old glob-overlap risk is gone by construction, not by luck.** The
+  previous single-directory layout (`components/<name>/{<env>.yaml,values-<env>.yaml}`)
+  relied on the outer `clusters` matrix silently dropping a false-positive
+  match on the values file (its trimmed filename matched no real
+  environment label). Splitting into sibling `environments/`/`values/`
+  directories removes that reliance entirely — `components/*/environments/*.yaml`
+  structurally cannot match anything under `components/<name>/values/`,
+  so there's nothing left to filter.
+- **A `values/<env>.yaml` that doesn't exist yet is not "no overrides,"
   it's a sync error.** Today's `values: ""` default (an empty string,
-  always present) means a service with no paired `values/` file just
-  gets no overrides — safe by construction. `valueFiles` has no such
-  fallback: if `dev.yaml` exists but `values-dev.yaml` doesn't yet (e.g.
-  a service onboarded before its first `Release` ever ran), Helm fails to
-  resolve the referenced file and the `Application` goes unhealthy. Either
-  onboarding must always create an initial `values-<env>.yaml` alongside
-  `dev.yaml` (even if near-empty), or the Release controller must be the
-  thing that creates `dev.yaml` in the first place — so the two files are
-  never allowed to exist independently. This needs a decision before
+  always present in the identity file) means a service with no paired
+  `values/` file just gets no overrides — safe by construction.
+  `valueFiles` has no such fallback: if `environments/dev.yaml` exists
+  but `values/dev.yaml` doesn't yet (e.g. a service onboarded before its
+  first `Release` ever ran), Helm fails to resolve the referenced file
+  and the `Application` goes unhealthy. Either onboarding must always
+  create an initial `values/<env>.yaml` alongside `environments/<env>.yaml`
+  (even if near-empty), or the Release controller must be the thing that
+  creates `environments/<env>.yaml` in the first place — so the two files
+  are never allowed to exist independently. This needs a decision before
   implementation, not after.
 
 ## End-to-end flow
 
 ```mermaid
 flowchart TD
-    R["Release CR<br/>payments-dev<br/>database.ref: payments-db"] -->|reconciled by| RC["Release controller"]
-    DB["Database CR<br/>payments-db"] -.->|resolved by| RC
-    RC -->|writes secretName| GF["components/payments/<br/>dev.yaml + values-dev.yaml"]
-    GF -->|read by| AS["ApplicationSet"]
-    AS -->|chartPath + valuesFile| HC["payments Helm chart"]
+    R["Release CR<br/>payments-dev<br/>spec.bindings.database.ref: payments-db"] -->|reconciled by| RC["Release controller"]
+    DB["Database CR<br/>payments-db<br/>status.connectionSecretRef"] -.->|GET + resolved by| RC
+    RC -->|writes secretName| GF["components/payments/<br/>environments/dev.yaml (unchanged)<br/>values/dev.yaml (written)"]
+    GF -->|environments/*.yaml read by| AS["ApplicationSet"]
+    AS -->|chartPath + values/dev.yaml| HC["payments Helm chart"]
     HC -->|renders 5x secretKeyRef| DEP["Deployment"]
-    DEP -->|DB_HOST, DB_PORT, DB_USER,<br/>DB_PASSWORD, DB_NAME| SEC[("payments-db-database-<br/>connection-details<br/>(endpoint/port/username/<br/>password/dbname)")]
+    DEP -->|DB_HOST, DB_PORT, DB_USER,<br/>DB_PASSWORD, DB_NAME| SEC[("payments-db-connection<br/>(endpoint/port/username/<br/>password/dbname)")]
 ```
 
 ```mermaid
@@ -414,75 +539,114 @@ sequenceDiagram
     actor Dev as Developer
     participant Rel as Release/payments-dev
     participant RC as Release controller
+    participant DBCR as Database/payments-db
     participant Git as GitOps repo
     participant ACD as ApplicationSet
     participant Chart as payments chart
 
-    Dev->>Rel: apply Release (database.enabled=true, ref=payments-db)
+    Dev->>Rel: apply Release (bindings.database.enabled=true, ref=payments-db)
     RC->>Rel: watch
-    RC->>RC: resolve ref → Database/payments-db's<br/>connection-secret name (the contract)
-    RC->>Git: write components/payments/values-dev.yaml<br/>(database.enabled: true,<br/>secretName: payments-db-database-connection-details)
-    ACD->>Git: read dev.yaml + values-dev.yaml
-    ACD->>Chart: helm template --values values-dev.yaml
+    RC->>DBCR: GET Database/payments-db
+    DBCR-->>RC: status.connectionSecretRef = {name: payments-db-connection, namespace: payments}
+    RC->>Git: write components/payments/values/dev.yaml<br/>(database.enabled: true,<br/>secretName: payments-db-connection)
+    ACD->>Git: read environments/dev.yaml + values/dev.yaml
+    ACD->>Chart: helm template --values values/dev.yaml
     Chart->>Chart: render 5x secretKeyRef<br/>(endpoint→DB_HOST, port→DB_PORT, ...)
     Note over Chart: pod picks up real DB credentials
 ```
 
 The controller owns the *translation* step only (Release intent → Helm
-values). Everything before it (`Component`, `Release`) stays Helm-agnostic;
-everything after it (`ApplicationSet`, chart) stays Release-agnostic — the
-ApplicationSet has no idea `database.enabled` means anything, it's just a
-key in a values file.
+values). Everything before it (`Component`, `Release`, `Database`) stays
+Helm-agnostic; everything after it (`ApplicationSet`, chart) stays
+Release-agnostic — the ApplicationSet has no idea `database.enabled`
+means anything, it's just a key in a values file.
 
 ## Extending to more runtime bindings
 
 The same mechanism generalizes to any runtime dependency without touching
-the ApplicationSet or the translation architecture — only the Release
-spec, the controller's field mapping, and the chart's own template grow:
+the ApplicationSet or the translation architecture — only `spec.bindings`,
+the controller's per-binding resolution, and the chart's own template
+grow:
 
 ```yaml
-# values-dev.yaml, further down the roadmap
+spec:
+  bindings:
+    database:
+      enabled: true
+      ref: payments-db
+
+    redis:
+      enabled: true
+      ref: payments-cache
+
+    kafka:
+      enabled: true
+      ref: payments-events
+```
+
+```yaml
+# components/payments/values/dev.yaml, further down the roadmap
 database:
   enabled: true
-  secretName: payments-db-database-connection-details
+  secretName: payments-db-connection
 
 redis:
   enabled: true
-  secretName: payments-redis-connection-details
+  secretName: payments-cache-creds
 
 kafka:
   enabled: true
-  secretName: payments-kafka-connection-details
+  secretName: payments-events-auth
 
 queue:
   enabled: false
 ```
 
-Each binding follows the identical `enabled` + `secretName` (or
-`ref`-resolved-to-`secretName`) shape at the Release/values-file level, so
-the chart-side pattern (`{{- if .Values.<binding>.enabled }}`) and the
-controller-side pattern (resolve `ref` → write `secretName`) are
-copy-paste, not bespoke, per binding. What's *not* copy-paste is the
-Secret's own key names inside `secretName` — `redis` and `kafka` each need
-their own documented contract (own table of keys, own provisioning-side
-"MUST publish exactly these"), the same way the Database Connection
-Secret Contract section above pins down `database`'s five keys. Skipping
-that step per binding is exactly how the chart ends up silently coupled
-to one provisioner's field names again.
+The `secretName`s above are deliberately unrelated-looking strings, not
+`payments-<binding>-connection-details` variants — that's the point: each
+one came from that binding's own resource's status, not from a pattern.
+Each binding follows the identical `enabled` + `ref` shape under
+`spec.bindings`, and the identical `enabled` + `secretName` shape in the
+values file, so the chart-side pattern (`{{- if .Values.<binding>.enabled }}`)
+and the controller-side pattern (resolve `ref` → some CR → its own
+status → `secretName`) are copy-paste, not bespoke, per binding. What's
+*not* copy-paste is the Secret's own key names inside `secretName` —
+`redis` and `kafka` each need their own documented key contract (own
+table of keys, own "MUST publish exactly these"), the same way the
+[Database Connection Secret Contract](#database-connection-secret-contract)
+above pins down `database`'s five keys. Skipping that step per binding is
+exactly how the chart ends up silently coupled to one provisioner's field
+names again — the naming-convention mistake this document just spent two
+sections undoing for `database` specifically.
+
+This is not, yet, a fully generic "arbitrary binding list" API — `database`,
+`redis`, `kafka`, `queue` are typed fields under `bindings`, not a
+map/array a caller could put anything into. That's a deliberate scope
+limit for this design, not an oversight: a typed field per binding keeps
+the Release controller's resolution logic (and each binding's own key
+contract) explicit and reviewable per binding, rather than generic code
+that has to dispatch on an arbitrary string. Generalizing further is a
+later decision, if it's ever needed.
 
 ## Design rationale
 
-- **No YAML embedded inside YAML.** `values-dev.yaml` is a real Helm
-  values file on disk, referenced by path (`valuesFile`) — not a string
-  value holding a block of YAML text inside another YAML document.
+- **No YAML embedded inside YAML.** `values/<env>.yaml` is a real Helm
+  values file on disk, referenced by a structural path convention — not a
+  string value holding a block of YAML text inside another YAML document.
 - **No field-by-field translation layer in the ApplicationSet.** The
   ApplicationSet's only job is "read metadata, hand the values file to
   Helm." It does not know what `database.enabled` means, so adding a new
   binding never requires an ApplicationSet change.
-- **The Release API stays implementation-agnostic.** `spec.database.ref`
+- **The Release API stays implementation-agnostic.** `spec.bindings.database.ref`
   is a platform-level reference, not a Helm value name — the Release
-  controller is the one place that knows `ref` resolves to
-  `secretName`, so that mapping can change without changing the CR shape.
+  controller is the one place that knows how `ref` resolves to
+  `secretName` (via that binding's own resource's status), so that
+  resolution can change without changing the CR shape.
+- **No fixed Secret-naming convention.** The contract fixes what's
+  *inside* the Secret, never what it's *called* — `Database.status.connectionSecretRef`
+  is the one legitimate way to learn the name, so no provisioner is ever
+  locked into (or can accidentally break) a naming string nothing at the
+  Kubernetes level actually enforces.
 
 ## Relationship to what exists today
 
@@ -511,9 +675,9 @@ discovering by surprise mid-implementation:
   content through as a *string* (`helm.values: "{{.values}}"`), where that
   string is itself a YAML block scalar (`values: |`) embedded inside
   `values/<service>/<env>.yaml`. That's the YAML-inside-YAML pattern this
-  document explicitly avoids. Moving to `valuesFile` + `helm.valueFiles`
-  (a real file reference, no merge generator, no string-embedded YAML) is
-  a strict improvement over the current mechanism, not just a database-specific
+  document explicitly avoids. Moving to `helm.valueFiles` (a real file
+  reference, no merge generator, no string-embedded YAML) is a strict
+  improvement over the current mechanism, not just a database-specific
   addition — worth landing even before any runtime binding uses it.
 - **Naming.** This document uses `Release` per the design as given, which
   resolves the `ComponentDeployment` **or similar** naming left open in
@@ -522,25 +686,31 @@ discovering by surprise mid-implementation:
   should be reconciled with it so the two docs don't describe what reads
   as two different resources.
 - **The Database Connection Secret Contract formalizes an existing,
-  working pattern rather than inventing one.** `helm-charts/crossplane-compositions`'
+  working pattern for the *keys*, but deliberately diverges from existing
+  precedent on the *name*.** `helm-charts/crossplane-compositions`'
   `RDSInstance` composition already republishes AWS's raw RDS connection
   info into an `endpoint`/`port`/`username`/`password`/`dbname`-shaped
   Secret (its `connection-secret` `Object` resource), and
   `backend-operator` already consumes exactly that shape via
   `secretKeyRefEnv`, remapping it to `DB_HOST`/`DB_PORT`/`DB_USER`/
-  `DB_PASSWORD`/`DB_NAME` in `internal/controller/backend_controller.go`.
-  What's new here is only naming that shape a **contract** every current
-  and future database-provisioning path must honor, instead of it being
-  one composition's private implementation detail that a scaffolded
-  chart would otherwise have to reverse-engineer.
+  `DB_PASSWORD`/`DB_NAME` in `internal/controller/backend_controller.go`
+  — that part carries over directly. But `backend-operator` also
+  *computes* the Secret's name itself (`connSecretName()` builds
+  `{rdsXRName}-database-connection-details` from the XR's own name,
+  rather than reading it from anywhere) — a naming-convention coupling
+  that worked when `backend-operator` was the only consumer of the only
+  provisioner. `Database.status.connectionSecretRef` replaces that
+  pattern going forward, specifically so a second provisioner (or a
+  renamed composition) never has to match `backend-operator`'s string
+  convention to keep working.
 
 ## Responsibilities summary
 
 | Layer | Owns |
 |---|---|
-| **Database composition/controller** | Provisions the real database, publishes its connection Secret in the fixed contract shape — never anything else |
+| **Database composition/controller** | Provisions the real database, publishes its connection Secret in the fixed contract key-shape into the workload's own namespace, and reports it via `status.connectionSecretRef` — never a fixed Secret name |
 | **Scaffolder** | Defines the supported runtime integration points in the Helm chart, disabled by default |
-| **Release CR** | Expresses which runtime dependencies are enabled, for a specific component + environment |
-| **Release controller** | Resolves that intent (including `ref` → the provisioner's actual `secretName`), writes the corresponding values into `values-<environment>.yaml` |
-| **ApplicationSet** | Reads deployment metadata, passes the adjacent values file straight to Helm |
+| **Release CR** | Expresses which runtime dependencies are enabled, under `spec.bindings`, for a specific component + environment |
+| **Release controller** | Resolves each binding's `ref` through its resource's `status` (never by reconstructing a name), writes the corresponding values into `components/<component>/values/<environment>.yaml` |
+| **ApplicationSet** | Reads `components/<component>/environments/<environment>.yaml` metadata, passes the paired `values/<environment>.yaml` straight to Helm |
 | **Helm chart** | Maps the contract's fixed Secret keys onto the application's own env var names |
